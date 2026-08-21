@@ -1,0 +1,26 @@
+# --- Python environment ---
+# Never commit the venv itself; requirements.txt recreates it.
+.venv/
+__pycache__/
+*.pyc
+
+# --- Jupyter ---
+.ipynb_checkpoints/
+
+
+produced_data/*.csv
+!produced_data/stations.csv
+!produced_data/stations_4326.csv
+
+# --- Secrets / scratch ---
+trash/
+*APIKEY*
+*.key
+*.log
+
+
+
+.DS_Store
+Thumbs.db
+
+.claude/

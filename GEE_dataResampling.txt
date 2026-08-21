@@ -1,0 +1,169 @@
+
+/**
+ * Monthly remote-sensing predictors at station points, 2001-2024.
+ *
+ * Sources : MODIS/061/MOD16A2GF (500 m, 8-day) + ECMWF/ERA5_LAND/DAILY_AGGR (~11 km, daily)
+ * Output  : one long-format CSV, 17 predictors x {central pixel, native 3x3 mean}
+ *           per station-month.
+ *
+ * Each sensor is sampled in its OWN native projection, so the 3x3 kernel is a
+ * true native neighbourhood and no reproject() is needed anywhere. The two
+ * tables are joined on (station, month) into a single output.
+ */
+
+// ---------------------------------------------------------------- CONFIG --
+var ASSET    = 'projects/geedatasampling/assets/stations_4326';
+var ID_FIELD = 'station_id';               // <-- your station identifier column
+var START    = ee.Date('2001-01-01');
+var END      = ee.Date('2025-01-01');      // exclusive
+var TILE     = 4;                          // raise to 8/16 only if still short on memory
+
+// -------------------------------------------------------------- STATIONS --
+// NOTE: X_new / Y_new must be lon/lat in degrees, not projected metres.
+var stations = ee.FeatureCollection(ASSET).map(function (f) {
+  return f.setGeometry(ee.Geometry.Point(
+    [ee.Number(f.get('X_new')), ee.Number(f.get('Y_new'))], 'EPSG:4326'));
+});
+var aoi = stations.geometry().bounds().buffer(3e4);   // covers the 3x3 ERA5 window
+
+Map.centerObject(stations, 9);
+Map.addLayer(stations, {color: 'red'}, 'Stations');
+
+// --------------------------------------------------------------- SOURCES --
+// MODIS ET -> mm/day. Fill codes 32761-32767 masked; composite length taken
+// from system:time_end (8 d, except 5-6 d for the last composite of each year).
+var modisSrc = ee.ImageCollection('MODIS/061/MOD16A2GF').select('ET')
+  .filterDate(START.advance(-10, 'day'), END).filterBounds(aoi);
+var MODIS_PROJ = modisSrc.first().projection();
+
+var modisRate = modisSrc.map(function (img) {
+  var t0 = ee.Date(img.get('system:time_start'));
+  var t1 = ee.Date(img.get('system:time_end'));
+  return img.updateMask(img.lte(32700))
+    .multiply(0.1).divide(t1.difference(t0, 'day').max(1)).rename('rate').toFloat()
+    .set('system:time_start', img.get('system:time_start'))
+    .set('t0', t0.millis()).set('t1', t1.millis());
+});
+
+var era5 = ee.ImageCollection('ECMWF/ERA5_LAND/DAILY_AGGR')
+  .filterDate(START, END).filterBounds(aoi)
+  .map(function (img) {
+    var p = img.select('total_precipitation_sum').multiply(1000);        // m -> mm
+    return ee.Image([
+      img.select('temperature_2m').subtract(273.15).rename('Tmean'),
+      img.select('temperature_2m_min').subtract(273.15).rename('Tmin'),
+      img.select('temperature_2m_max').subtract(273.15).rename('Tmax'),
+      p.rename('P'),
+      p.gte(1).rename('Prain'),
+      img.select('surface_solar_radiation_downwards_sum').divide(1e6).rename('Rad'),
+      img.select('total_evaporation_sum').multiply(-1000).rename('ETe')   // m up -> mm down
+    ]).copyProperties(img, ['system:time_start']);
+  });
+var ERA5_PROJ = era5.first().projection();
+
+// One pass over the imagery per month instead of one pass per statistic.
+var MOD_STATS = ee.Reducer.min()
+  .combine(ee.Reducer.max(), null, true)
+  .combine(ee.Reducer.sum(), null, true);
+
+var ERA_STATS = ee.Reducer.mean()
+  .combine(ee.Reducer.min(), null, true)
+  .combine(ee.Reducer.max(), null, true)
+  .combine(ee.Reducer.sum(), null, true);
+
+var MOD_IN  = ['rate_min', 'rate_max', 'mm_sum'];
+var MOD_OUT = ['ET_MODIS_min_daily', 'ET_MODIS_max_daily', 'ET_MODIS_total_sum'];
+
+var ERA_IN  = ['ETe_min', 'ETe_max', 'ETe_sum',
+               'P_sum', 'P_min', 'P_max', 'Prain_sum',
+               'Tmean_mean', 'Tmin_mean', 'Tmax_mean', 'Tmin_min', 'Tmax_max',
+               'Rad_mean', 'Rad_sum'];
+var ERA_OUT = ['ET_ERA5_min_daily', 'ET_ERA5_max_daily', 'ET_ERA5_total_sum',
+               'P_total_sum', 'P_min_daily', 'P_max_daily', 'P_rainy_days_count',
+               'T_monthly_mean', 'T_min_daily_avg', 'T_max_daily_avg',
+               'T_min_abs', 'T_max_abs',
+               'Rad_daily_mean_MJ', 'Rad_monthly_sum_MJ'];
+
+// ------------------------------------------------------- MONTHLY IMAGES --
+// Each 8-day composite contributes only the days it shares with the month.
+var monthlyModis = function (date) {
+  var s = ee.Date(date), e = s.advance(1, 'month');
+  return modisRate.filterDate(s.advance(-10, 'day'), e)
+    .map(function (img) {
+      var ov = ee.Date(ee.Number(img.get('t1')).min(e.millis()))
+        .difference(ee.Date(ee.Number(img.get('t0')).max(s.millis())), 'day').max(0);
+      // toFloat(): the per-composite divisor and overlap weight otherwise give
+      // each image a different ranged-float type, which reduce() rejects.
+      return img.addBands(img.multiply(ov).rename('mm')).toFloat().set('ov', ov);
+    })
+    .filter(ee.Filter.gt('ov', 0))
+    .reduce(MOD_STATS).select(MOD_IN, MOD_OUT)
+    .set('year_month', s.format('YYYY-MM'));
+};
+
+var monthlyEra5 = function (date) {
+  var s = ee.Date(date);
+  return era5.filterDate(s, s.advance(1, 'month'))
+    .reduce(ERA_STATS).select(ERA_IN, ERA_OUT)
+    .set('year_month', s.format('YYYY-MM'));
+};
+
+var dates = ee.List.sequence(0, END.difference(START, 'month').subtract(1))
+  .map(function (i) { return START.advance(i, 'month'); });
+
+// ------------------------------------------------------------ EXTRACTION --
+var tag = function (img, prefix) {
+  return img.rename(img.bandNames().map(function (b) {
+    return ee.String(prefix).cat(b);
+  }));
+};
+
+// Sampled in `proj`, so focalMean(1,'square','pixels') == native 3x3.
+var extract = function (builder, proj) {
+  return ee.ImageCollection(dates.map(builder)).map(function (img) {
+    var stack = tag(img, 'pix_')
+      .addBands(tag(img.focalMean(1, 'square', 'pixels'), 'avg9_'));
+    return stack.reduceRegions({
+      collection: stations,
+      reducer: ee.Reducer.first(),
+      crs: proj,
+      tileScale: TILE
+    }).map(function (f) {
+      return f.setGeometry(null).set('year_month', img.get('year_month'));
+    });
+  }).flatten();
+};
+
+var onKey = ee.Filter.and(
+  ee.Filter.equals({leftField: ID_FIELD,     rightField: ID_FIELD}),
+  ee.Filter.equals({leftField: 'year_month', rightField: 'year_month'}));
+
+var table = ee.Join.inner('m', 'e')
+  .apply(extract(monthlyModis, MODIS_PROJ), extract(monthlyEra5, ERA5_PROJ), onKey)
+  .map(function (f) {
+    return ee.Feature(f.get('m')).copyProperties(ee.Feature(f.get('e')));
+  });
+
+var BASE = MOD_OUT.concat(ERA_OUT);
+var SELECTORS = [ID_FIELD, 'year_month']
+  .concat(BASE.map(function (b) { return 'pix_' + b; }))
+  .concat(BASE.map(function (b) { return 'avg9_' + b; }));
+
+// ----------------------------------------------- SANITY CHECK (cheap) -----
+// One month, three stations. Never print the full table interactively.
+var TEST = ee.Date('2010-06-01');
+print('Months', dates.size());
+print('MODIS sample', monthlyModis(TEST).reduceRegions({
+  collection: stations.limit(3), reducer: ee.Reducer.first(), crs: MODIS_PROJ}));
+print('ERA5 sample', monthlyEra5(TEST).reduceRegions({
+  collection: stations.limit(3), reducer: ee.Reducer.first(), crs: ERA5_PROJ}));
+
+// ---------------------------------------------------------------- EXPORT --
+Export.table.toDrive({
+  collection: table,
+  description: 'Monthly_SoilMoisture_Predictors_2001_2024',
+  folder: 'GEE_Monthly_Predictors',
+  fileNamePrefix: 'monthly_predictors_2001_2024',
+  fileFormat: 'CSV',
+  selectors: SELECTORS
+});
